@@ -5,7 +5,7 @@
 //! nothing to reconcile on the way back up. A relay that could resume a tether
 //! session across a restart would be a relay with a session on disk, and that
 //! is a thing this tool refuses to have. A persistent room is the one
-//! exception, and its file holds no message (see [`tether_relay::room`]).
+//! exception, with its backlog and files (see [`tether_relay::room`]).
 
 use std::process::ExitCode;
 

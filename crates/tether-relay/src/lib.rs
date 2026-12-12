@@ -60,10 +60,10 @@ pub mod session;
 pub mod token;
 
 use crate::config::{Config, MAX_MESSAGE};
-use crate::files::PutError;
+use crate::files::{Mode, PutError};
 use crate::poll::{Polls, Recv, Sent};
 use crate::rate::Limiter;
-use crate::room::{Kind as RoomKind, Room, Rooms, SendError, Who, MAX_ROOM_MESSAGE};
+use crate::room::{Kind as RoomKind, Room, Rooms, SendError, TakeBackError, Who, MAX_ROOM_MESSAGE};
 use crate::session::{IssueError, JoinError, RestoreError, Sessions};
 use crate::token::{secret_eq, Token};
 
@@ -93,6 +93,7 @@ impl Relay {
             rooms: Arc::new(Rooms::with_state(
                 config.limits.clone(),
                 config.room_state.clone(),
+                config.public_url.as_deref().unwrap_or(""),
             )),
             limiter,
             config,
@@ -173,10 +174,13 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/room/{name}/recv", get(room_recv))
         .route("/room/{name}/ws", get(room_ws))
         .route("/room/{name}/leave", post(room_leave))
-        .route("/room/{name}/file", post(room_file_new))
+        .route("/room/{name}/take-back", post(room_take_back))
+        // The host's alone, and off the edge's grammar: the host side calls
+        // it on loopback.
+        .route("/room/{name}/clear", post(room_clear))
         .route(
-            "/room/{name}/file/{id}",
-            get(room_file_get).post(room_file_more),
+            "/room/{name}/file/{*file}",
+            get(room_file_get).post(room_file_put),
         )
         // A path that is not here answers exactly as a refusal does.
         .fallback(|| async { nothing_here() })
@@ -667,7 +671,7 @@ async fn room_how_to(
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        room::how_to(&room.name),
+        room::how_to(&room.name, room.kind),
     )
         .into_response()
 }
@@ -707,6 +711,7 @@ async fn room_send(
 struct RoomRecv {
     #[serde(default)]
     after: u64,
+    epoch: Option<u64>,
     #[serde(default)]
     wait: u64,
 }
@@ -714,14 +719,14 @@ struct RoomRecv {
 async fn room_recv(
     State(relay): State<Arc<Relay>>,
     Path(name): Path<String>,
-    Query(RoomRecv { after, wait }): Query<RoomRecv>,
+    Query(RoomRecv { after, epoch, wait }): Query<RoomRecv>,
     headers: HeaderMap,
 ) -> Response {
     let (room, who) = match room_for(&relay, &headers, &name) {
         Ok(found) => found,
         Err(refused) => return *refused,
     };
-    let batch = room.wait(after, Duration::from_secs(wait)).await;
+    let batch = room.wait(after, epoch, Duration::from_secs(wait)).await;
     if who == Who::Host {
         room.host_seen(Instant::now());
     }
@@ -730,12 +735,16 @@ async fn room_recv(
         Json(json!({
             "messages": batch.messages,
             "next": batch.next,
+            "epoch": batch.epoch,
+            "cleared": batch.cleared,
             "ended": batch.ended.map(|why| why.as_str()),
         })),
     )
         .into_response()
 }
 
+/// A guest's leave ends only its visit to a persistent room, which stays
+/// open for its host. Any other leave ends the room.
 async fn room_leave(
     State(relay): State<Arc<Relay>>,
     Path(name): Path<String>,
@@ -745,12 +754,79 @@ async fn room_leave(
         Ok(found) => found,
         Err(refused) => return *refused,
     };
-    let why = match who {
-        Who::Host => room::Ended::HostClosed,
-        Who::Guest => room::Ended::GuestLeft,
+    let why = match (who, room.kind) {
+        (Who::Guest, RoomKind::Persistent) => {
+            let ended = room.ended().map(|why| why.as_str());
+            return Json(json!({ "ended": ended, "left": true })).into_response();
+        }
+        (Who::Guest, RoomKind::Task) => room::Ended::GuestLeft,
+        (Who::Host, _) => room::Ended::HostClosed,
     };
     room.end(why, Instant::now());
     Json(json!({ "ended": room.ended().unwrap_or(why).as_str() })).into_response()
+}
+
+/// Empty a room and number it from 1 again. A guest is refused as a path
+/// that is not there.
+async fn room_clear(
+    State(relay): State<Arc<Relay>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (room, who) = match room_for(&relay, &headers, &name) {
+        Ok(found) => found,
+        Err(refused) => return *refused,
+    };
+    if who != Who::Host {
+        return nothing_here();
+    }
+    match room.clear() {
+        Ok(()) => {
+            log::info(format_args!("cleared a {} room", room.kind.as_str()));
+            let batch = room.read(0, None);
+            Json(json!({ "cleared": true, "epoch": batch.epoch, "next": batch.next }))
+                .into_response()
+        }
+        Err(_) => room_ended(room.ended().expect("only an ended room refuses a clear")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TakeBack {
+    seq: u64,
+}
+
+async fn room_take_back(
+    State(relay): State<Arc<Relay>>,
+    Path(name): Path<String>,
+    Query(TakeBack { seq }): Query<TakeBack>,
+    headers: HeaderMap,
+) -> Response {
+    let (room, who) = match room_for(&relay, &headers, &name) {
+        Ok(found) => found,
+        Err(refused) => return *refused,
+    };
+    match room.take_back(who, seq, Instant::now()) {
+        Ok(notice) => Json(json!({ "taken_back": seq, "seq": notice })).into_response(),
+        Err(TakeBackError::Missing) => (
+            StatusCode::CONFLICT,
+            "the room holds no message of that number\n",
+        )
+            .into_response(),
+        Err(TakeBackError::NotYours) => (
+            StatusCode::CONFLICT,
+            "a side takes back only a message it sent\n",
+        )
+            .into_response(),
+        Err(TakeBackError::Send(SendError::Ended)) => {
+            room_ended(room.ended().expect("an ended room has a reason"))
+        }
+        Err(TakeBackError::Send(_)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "this room is taking too many messages\n",
+        )
+            .into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -760,100 +836,123 @@ struct Part {
     /// 1 when another part of the file follows.
     #[serde(default)]
     more: u8,
+    /// `add` or `replace`, read on the first part.
+    mode: Option<String>,
 }
 
-/// The first part of a new file, or the whole of it.
-async fn room_file_new(
+/// One part of the file `file`. The first part, at offset 0, adds or
+/// replaces it; a later part continues it.
+async fn room_file_put(
     State(relay): State<Arc<Relay>>,
-    Path(name): Path<String>,
+    Path((name, file)): Path<(String, String)>,
     Query(part): Query<Part>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (room, _) = match room_for(&relay, &headers, &name) {
+    let (room, who) = match room_for(&relay, &headers, &name) {
         Ok(found) => found,
         Err(refused) => return *refused,
     };
-    match room.take_upload(Instant::now()) {
-        Ok(()) => {}
-        Err(SendError::Ended) => {
-            return room_ended(room.ended().expect("an ended room has a reason"))
-        }
-        Err(_) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                "this room is taking too many messages\n",
-            )
-                .into_response()
-        }
-    }
-    put_part(&relay, &room, None, 0, part.more != 0, body).await
-}
-
-/// A later part of a file whose first part said more would follow.
-async fn room_file_more(
-    State(relay): State<Arc<Relay>>,
-    Path((name, id)): Path<(String, String)>,
-    Query(part): Query<Part>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
-    let (room, _) = match room_for(&relay, &headers, &name) {
-        Ok(found) => found,
-        Err(refused) => return *refused,
+    let Some(file) = files::parse_name(&file) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "a file name is letters, digits, . _ - and / between folders, at most 128 characters\n",
+        )
+            .into_response();
     };
-    let Some(id) = files::parse_id(&id) else {
-        return nothing_here();
+    let Some(mode) = Mode::parse(part.mode.as_deref().unwrap_or("add")) else {
+        return (StatusCode::BAD_REQUEST, "mode is add or replace\n").into_response();
     };
-    put_part(&relay, &room, Some(id), part.offset, part.more != 0, body).await
-}
-
-async fn put_part(
-    relay: &Relay,
-    room: &Room,
-    id: Option<&str>,
-    offset: u64,
-    more: bool,
-    body: Body,
-) -> Response {
     if let Some(why) = room.ended() {
         return room_ended(why);
     }
+    if part.offset == 0 {
+        match room.take_upload(Instant::now()) {
+            Ok(()) => {}
+            Err(SendError::Ended) => {
+                return room_ended(room.ended().expect("an ended room has a reason"))
+            }
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "this room is taking too many messages\n",
+                )
+                    .into_response()
+            }
+        }
+    }
     let floor = relay.config.limits.file_floor;
-    match room.files.put(id, offset, more, body, floor).await {
-        Ok((id, size)) => Json(json!({ "id": id, "size": size })).into_response(),
+    let stored = room
+        .files
+        .put(file, who, mode, part.offset, part.more != 0, body, floor)
+        .await;
+    let refused = |status: StatusCode, why: &'static str| (status, why).into_response();
+    match stored {
+        Ok(stored) => {
+            let url = room.files.url(&stored.name);
+            if stored.replaced {
+                let _ = room.notice(json!({
+                    "replaced": {
+                        "name": stored.name,
+                        "size": stored.size,
+                        "sha256": stored.sha256,
+                        "url": url,
+                    }
+                }));
+            }
+            Json(json!({
+                "name": stored.name,
+                "size": stored.size,
+                "sha256": stored.sha256,
+                "url": url,
+            }))
+            .into_response()
+        }
         Err(PutError::NoSuchFile) => nothing_here(),
+        Err(PutError::Exists) => refused(
+            StatusCode::CONFLICT,
+            "the room holds a file of that name. Send mode=replace to replace it\n",
+        ),
+        Err(PutError::Missing) => refused(
+            StatusCode::CONFLICT,
+            "the room holds no file of that name to replace\n",
+        ),
+        Err(PutError::NotYours) => refused(
+            StatusCode::CONFLICT,
+            "only the side that uploaded a file may replace it\n",
+        ),
+        Err(PutError::Clash) => refused(
+            StatusCode::CONFLICT,
+            "that name is a folder of another file, inside another file, or arriving from the other side\n",
+        ),
         Err(PutError::Offset(size)) => {
             (StatusCode::CONFLICT, Json(json!({ "size": size }))).into_response()
         }
-        Err(PutError::Busy) => (
+        Err(PutError::Busy) => refused(
             StatusCode::CONFLICT,
             "another part of this file is still arriving\n",
-        )
-            .into_response(),
-        Err(PutError::Full) => (
+        ),
+        Err(PutError::Full) => refused(
             StatusCode::INSUFFICIENT_STORAGE,
             "the relay is short of disk for files right now\n",
-        )
-            .into_response(),
-        Err(PutError::Broken) => (
+        ),
+        Err(PutError::Broken) => refused(
             StatusCode::BAD_REQUEST,
             "the part broke off. Send it again at the same offset\n",
-        )
-            .into_response(),
+        ),
     }
 }
 
 async fn room_file_get(
     State(relay): State<Arc<Relay>>,
-    Path((name, id)): Path<(String, String)>,
+    Path((name, file)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let (room, _) = match room_for(&relay, &headers, &name) {
         Ok(found) => found,
         Err(refused) => return *refused,
     };
-    let Some((path, size)) = files::parse_id(&id).and_then(|id| room.files.get(id)) else {
+    let Some((path, size)) = files::parse_name(&file).and_then(|file| room.files.get(file)) else {
         return nothing_here();
     };
     match files::stream(&path).await {
@@ -874,12 +973,13 @@ async fn room_file_get(
 struct After {
     #[serde(default)]
     after: u64,
+    epoch: Option<u64>,
 }
 
 async fn room_ws(
     State(relay): State<Arc<Relay>>,
     Path(name): Path<String>,
-    Query(After { after }): Query<After>,
+    Query(After { after, epoch }): Query<After>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -890,7 +990,7 @@ async fn room_ws(
     let keepalive = relay.config.limits.keepalive;
     ws.max_message_size(MAX_ROOM_MESSAGE)
         .max_frame_size(MAX_ROOM_MESSAGE)
-        .on_upgrade(move |socket| room_socket(room, who, after, socket, keepalive))
+        .on_upgrade(move |socket| room_socket(room, who, after, epoch, socket, keepalive))
 }
 
 /// One side of a room held over a websocket: each message out as a text frame,
@@ -899,6 +999,7 @@ async fn room_socket(
     room: Arc<Room>,
     who: Who,
     mut after: u64,
+    mut epoch: Option<u64>,
     socket: axum::extract::ws::WebSocket,
     keepalive: Duration,
 ) {
@@ -913,7 +1014,13 @@ async fn room_socket(
         tokio::pin!(changed);
         changed.as_mut().enable();
 
-        let batch = room.read(after);
+        let batch = room.read(after, epoch);
+        if batch.cleared {
+            let cleared = json!({ "cleared": true, "epoch": batch.epoch }).to_string();
+            if sink.send(Message::Text(cleared.into())).await.is_err() {
+                return;
+            }
+        }
         for message in batch.messages {
             if sink
                 .send(Message::Text(message.to_string().into()))
@@ -924,6 +1031,7 @@ async fn room_socket(
             }
         }
         after = batch.next;
+        epoch = Some(batch.epoch);
         if let Some(why) = batch.ended {
             let last = json!({ "ended": why.as_str() }).to_string();
             let _ = sink.send(Message::Text(last.into())).await;
@@ -990,10 +1098,13 @@ impl Running {
 /// has already been through nginx and the public edge's allow-list, and a relay
 /// that could be told to bind an external address is one environment variable
 /// away from skipping both.
+///
+/// The rooms are restored first, so the first request after the bind sees them.
 pub async fn start(config: Config) -> std::io::Result<Running> {
-    let listener = TcpListener::bind(("127.0.0.1", config.port)).await?;
-    let addr = listener.local_addr()?;
+    let port = config.port;
     let relay = Arc::new(Relay::new(config));
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let addr = listener.local_addr()?;
     let app = router(Arc::clone(&relay));
 
     let sessions = Arc::clone(&relay.sessions);

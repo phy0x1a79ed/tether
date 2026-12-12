@@ -189,6 +189,10 @@ pub struct Config {
     /// Where persistent rooms keep their files, so they outlive a restart.
     /// Absent means a restart ends them, as it ends every tether session.
     pub room_state: Option<PathBuf>,
+    /// The public address the edge serves rooms under, such as
+    /// `https://example.org`, which a file's url starts with. Absent means a
+    /// url that starts at the path, `/room/...`.
+    pub public_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -242,6 +246,10 @@ impl Config {
             room_state: env::var_os("AWM_TETHER_ROOM_STATE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            public_url: env::var("AWM_TETHER_PUBLIC_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
         })
     }
 }

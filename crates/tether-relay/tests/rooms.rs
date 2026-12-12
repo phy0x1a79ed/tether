@@ -28,6 +28,7 @@ async fn relay_with_state(limits: Limits, room_state: Option<std::path::PathBuf>
         max_sessions: 64,
         client_ip_header: "cf-connecting-ip".into(),
         room_state,
+        public_url: Some("https://relay.example".into()),
         build: "test".into(),
         limits,
     })
@@ -178,18 +179,41 @@ async fn a_persistent_room_comes_back_after_a_relay_restart() {
     let send = format!("/room/{}/send", room.name);
     let (_, body) = guest(r.addr, "POST", &send, r#"{"from":"g","text":"before"}"#).await;
     let before = json(&body)["seq"].as_u64().unwrap();
-    let (_, body) = guest(r.addr, "POST", &format!("/room/{}/file", room.name), "kept").await;
-    let kept = json(&body)["id"].as_str().unwrap().to_string();
+    host(
+        r.addr,
+        &room,
+        "POST",
+        &send,
+        r#"{"from":"opal","text":"reply"}"#,
+    )
+    .await;
+    let (_, body) = guest(
+        r.addr,
+        "POST",
+        &format!("/room/{}/file/kept.txt", room.name),
+        "kept",
+    )
+    .await;
+    let kept = json(&body)["name"].as_str().unwrap().to_string();
     guest(
         r.addr,
         "POST",
-        &format!("/room/{}/file", task.name),
+        &format!("/room/{}/file/swept.txt", task.name),
         "swept",
     )
     .await;
+    let from_start = format!("/room/{}/recv?after=0", room.name);
+    let (_, was) = guest(r.addr, "GET", &from_start, "").await;
     r.stop();
 
     let r = relay_with_state(Limits::default(), Some(dir.clone())).await;
+    let (_, now) = guest(r.addr, "GET", &from_start, "").await;
+    assert_eq!(
+        json(&now)["messages"],
+        json(&was)["messages"],
+        "a guest from the start sees the same messages, seqs and sides"
+    );
+    assert_eq!(json(&now)["messages"].as_array().unwrap().len(), 2);
     let (status, _) = guest(r.addr, "GET", &format!("/room/{}", task.name), "").await;
     assert_eq!(status, 404, "a task room ends with the relay");
     let recv = format!("/room/{}/recv?after={before}", room.name);
@@ -207,8 +231,8 @@ async fn a_persistent_room_comes_back_after_a_relay_restart() {
     assert!(json(&body)["seq"].as_u64().unwrap() > before);
     let (_, body) = guest(r.addr, "GET", &recv, "").await;
     let got = json(&body);
-    assert_eq!(got["messages"][0]["text"], "after");
-    assert_eq!(got["messages"][0]["by"], "host");
+    assert_eq!(got["messages"][1]["text"], "after");
+    assert_eq!(got["messages"][1]["by"], "host");
     let (status, body) = guest(
         r.addr,
         "GET",
@@ -401,7 +425,7 @@ async fn next_text(
 }
 
 #[tokio::test]
-async fn a_guest_leaving_ends_the_room_for_both_and_the_name_then_stops_answering() {
+async fn a_guest_leaving_a_task_room_ends_it_for_both_and_the_name_then_stops_answering() {
     let limits = Limits {
         room_linger: Duration::from_millis(200),
         ..Limits::default()
@@ -582,26 +606,20 @@ async fn a_file_goes_up_in_parts_and_comes_down_whole_once_the_last_is_in() {
     let room = open(r.addr).await;
     // Larger than axum's default body limit, which the file routes must not apply.
     let first = "a".repeat(3 * 1024 * 1024);
-    let (status, body) = guest(
-        r.addr,
-        "POST",
-        &format!("/room/{}/file?more=1", room.name),
-        &first,
-    )
-    .await;
+    let file = format!("/room/{}/file/logs/run-1.txt", room.name);
+    let (status, body) = guest(r.addr, "POST", &format!("{file}?more=1"), &first).await;
     assert_eq!(status, 200, "{body}");
     let v = json(&body);
-    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["name"], "logs/run-1.txt");
     assert_eq!(v["size"], first.len());
-    let file = format!("/room/{}/file/{id}", room.name);
+    assert!(v["sha256"].is_null(), "no digest before the last part");
 
     let (status, _) = guest(r.addr, "GET", &file, "").await;
     assert_eq!(status, 404, "an unfinished file is not fetchable");
-    let (status, body) = host(r.addr, &room, "POST", &format!("{file}?offset=5"), "zz").await;
+    let (status, body) = guest(r.addr, "POST", &format!("{file}?offset=5"), "zz").await;
     assert_eq!(status, 409);
     assert_eq!(json(&body)["size"], first.len());
-
-    let (status, body) = host(
+    let (status, _) = host(
         r.addr,
         &room,
         "POST",
@@ -609,8 +627,29 @@ async fn a_file_goes_up_in_parts_and_comes_down_whole_once_the_last_is_in() {
         "tail",
     )
     .await;
+    assert_eq!(
+        status, 404,
+        "only the side that started an upload continues it"
+    );
+
+    let (status, body) = guest(
+        r.addr,
+        "POST",
+        &format!("{file}?offset={}", first.len()),
+        "tail",
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(json(&body)["size"], first.len() + 4);
+    let v = json(&body);
+    assert_eq!(v["size"], first.len() + 4);
+    assert_eq!(v["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        v["url"],
+        format!(
+            "https://relay.example/room/{}/file/logs/run-1.txt",
+            room.name
+        )
+    );
     let (status, body) = guest(r.addr, "GET", &file, "").await;
     assert_eq!(status, 200);
     assert_eq!(body, format!("{first}tail"));
@@ -623,22 +662,266 @@ async fn a_file_goes_up_in_parts_and_comes_down_whole_once_the_last_is_in() {
     .await;
     assert_eq!(status, 404, "a finished file takes no more parts");
 
-    let (status, _) = guest(
-        r.addr,
-        "GET",
-        &format!("/room/{}/file/{}", room.name, "0".repeat(32)),
-        "",
-    )
-    .await;
+    let (status, _) = guest(r.addr, "GET", &format!("/room/{}/file/nope", room.name), "").await;
     assert_eq!(status, 404);
-    let message = format!(r#"{{"from":"g","file":{{"id":"{id}","name":"a.txt","size":3}}}}"#);
+    for bad in ["a%20b", "..%2Fx", "a//b", "x/"] {
+        let (status, _) = guest(
+            r.addr,
+            "POST",
+            &format!("/room/{}/file/{bad}", room.name),
+            "x",
+        )
+        .await;
+        assert!(status == 400 || status == 404, "{bad}: {status}");
+    }
+    let message = r#"{"from":"g","file":{"name":"logs/run-1.txt","size":3}}"#;
     let (status, _) = guest(
         r.addr,
         "POST",
         &format!("/room/{}/send", room.name),
-        &message,
+        message,
     )
     .await;
-    assert_eq!(status, 200, "a message names a file like any other field");
+    assert_eq!(status, 200);
+    let (_, body) = host(
+        r.addr,
+        &room,
+        "GET",
+        &format!("/room/{}/recv?after=0", room.name),
+        "",
+    )
+    .await;
+    assert_eq!(
+        json(&body)["messages"][0]["file"]["url"],
+        format!(
+            "https://relay.example/room/{}/file/logs/run-1.txt",
+            room.name
+        ),
+        "the relay sets the url of a file the room holds"
+    );
+    r.stop();
+}
+
+#[tokio::test]
+async fn an_upload_adds_or_replaces_and_a_replace_posts_a_notice() {
+    let r = relay(Limits::default()).await;
+    let room = open(r.addr).await;
+    let file = format!("/room/{}/file/notes.md", room.name);
+    let (status, _) = host(r.addr, &room, "POST", &format!("{file}?mode=replace"), "x").await;
+    assert_eq!(status, 409, "a replace needs a file to replace");
+    let (status, _) = host(r.addr, &room, "POST", &file, "one").await;
+    assert_eq!(status, 200);
+    let (status, body) = host(r.addr, &room, "POST", &file, "two").await;
+    assert_eq!(status, 409, "an add of a taken name: {body}");
+    let (status, _) = guest(r.addr, "POST", &format!("{file}?mode=replace"), "two").await;
+    assert_eq!(status, 409, "the other side may not replace");
+    let (status, _) = host(
+        r.addr,
+        &room,
+        "POST",
+        &format!("{file}?mode=sideways"),
+        "two",
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, body) = host(
+        r.addr,
+        &room,
+        "POST",
+        &format!("{file}?mode=replace"),
+        "two",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let sha = json(&body)["sha256"].as_str().unwrap().to_string();
+    let (_, got) = guest(r.addr, "GET", &file, "").await;
+    assert_eq!(got, "two", "the old bytes are gone");
+    let (_, body) = guest(
+        r.addr,
+        "GET",
+        &format!("/room/{}/recv?after=0", room.name),
+        "",
+    )
+    .await;
+    let notice = &json(&body)["messages"][0];
+    assert_eq!(notice["by"], "relay");
+    assert_eq!(notice["replaced"]["name"], "notes.md");
+    assert_eq!(notice["replaced"]["sha256"], sha.as_str());
+    r.stop();
+}
+
+#[tokio::test]
+async fn a_host_clears_on_the_same_link_and_a_guest_ahead_is_told() {
+    let r = relay(Limits::default()).await;
+    let room = open(r.addr).await;
+    let send = format!("/room/{}/send", room.name);
+    for i in 0..4 {
+        guest(
+            r.addr,
+            "POST",
+            &send,
+            &format!(r#"{{"from":"g","text":"{i}"}}"#),
+        )
+        .await;
+    }
+    host(
+        r.addr,
+        &room,
+        "POST",
+        &format!("/room/{}/file/a.txt", room.name),
+        "a",
+    )
+    .await;
+    let (mut ws, _) = connect_async(format!(
+        "ws://{}/room/{}/ws?after=4&epoch=0",
+        r.addr, room.name
+    ))
+    .await
+    .unwrap();
+
+    let clear = format!("/room/{}/clear", room.name);
+    let (status, body) = guest(r.addr, "POST", &clear, "").await;
+    let (_, missing) = guest(r.addr, "GET", "/no/such/path", "").await;
+    assert_eq!(
+        (status, body),
+        (404, missing),
+        "a guest's clear looks like no route"
+    );
+    let (status, body) = host(r.addr, &room, "POST", &clear, "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["epoch"], 1);
+
+    let (status, _) = guest(
+        r.addr,
+        "GET",
+        &format!("/room/{}/file/a.txt", room.name),
+        "",
+    )
+    .await;
+    assert_eq!(status, 404, "a clear removes the files");
+    let (_, body) = guest(r.addr, "POST", &send, r#"{"from":"g","text":"fresh"}"#).await;
+    assert_eq!(json(&body)["seq"], 1, "numbering starts again");
+
+    let (_, body) = guest(
+        r.addr,
+        "GET",
+        &format!("/room/{}/recv?after=4&epoch=0", room.name),
+        "",
+    )
+    .await;
+    let got = json(&body);
+    assert_eq!(got["cleared"], true);
+    assert_eq!(got["epoch"], 1);
+    assert_eq!(got["next"], 1);
+    assert_eq!(got["messages"].as_array().unwrap().len(), 1);
+    let (_, body) = guest(
+        r.addr,
+        "GET",
+        &format!("/room/{}/recv?after=1&epoch=1", room.name),
+        "",
+    )
+    .await;
+    assert_eq!(json(&body)["cleared"], false);
+
+    let frame = next_text(&mut ws).await;
+    assert_eq!(
+        (frame["cleared"].clone(), frame["epoch"].clone()),
+        (true.into(), 1.into())
+    );
+    let mut seen = next_text(&mut ws).await;
+    if seen.get("cleared").is_some() {
+        // The clear and the first post can land as two wakes.
+        seen = next_text(&mut ws).await;
+    }
+    assert_eq!(seen["text"], "fresh");
+    r.stop();
+}
+
+#[tokio::test]
+async fn a_guest_leaving_a_persistent_room_ends_only_its_visit() {
+    let r = relay(Limits::default()).await;
+    let auth = format!("Bearer {BEARER}");
+    let (_, body) = http(
+        r.addr,
+        "POST",
+        "/room",
+        &[("Authorization", &auth)],
+        r#"{"kind":"persistent"}"#,
+    )
+    .await;
+    let v = json(&body);
+    let room = Opened {
+        name: v["name"].as_str().unwrap().into(),
+        host: v["host"].as_str().unwrap().into(),
+    };
+    let (status, body) = guest(r.addr, "POST", &format!("/room/{}/leave", room.name), "").await;
+    assert_eq!(status, 200);
+    assert!(json(&body)["ended"].is_null(), "{body}");
+    let (status, how_to) = guest(r.addr, "GET", &format!("/room/{}", room.name), "").await;
+    assert_eq!(status, 200);
+    assert!(how_to.contains("ends your visit"));
+    let (status, _) = host(
+        r.addr,
+        &room,
+        "POST",
+        &format!("/room/{}/send", room.name),
+        r#"{"from":"opal"}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "the host keeps posting");
+    let (_, body) = guest(
+        r.addr,
+        "GET",
+        &format!("/room/{}/recv?after=0", room.name),
+        "",
+    )
+    .await;
+    assert!(json(&body)["ended"].is_null());
+    assert_eq!(r.relay.rooms.live(), 1);
+
+    let (_, body) = host(
+        r.addr,
+        &room,
+        "POST",
+        &format!("/room/{}/leave", room.name),
+        "",
+    )
+    .await;
+    assert_eq!(
+        json(&body)["ended"],
+        "the host closed the room",
+        "a host leave still ends it"
+    );
+    r.stop();
+}
+
+#[tokio::test]
+async fn a_side_takes_back_its_message_over_http() {
+    let r = relay(Limits::default()).await;
+    let room = open(r.addr).await;
+    let (_, body) = guest(
+        r.addr,
+        "POST",
+        &format!("/room/{}/send", room.name),
+        r#"{"from":"g","text":"oops"}"#,
+    )
+    .await;
+    let seq = json(&body)["seq"].as_u64().unwrap();
+    let take = format!("/room/{}/take-back?seq={seq}", room.name);
+    let (status, _) = host(r.addr, &room, "POST", &take, "").await;
+    assert_eq!(status, 409, "the host cannot take back the guest's message");
+    let (status, body) = guest(r.addr, "POST", &take, "").await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = host(
+        r.addr,
+        &room,
+        "GET",
+        &format!("/room/{}/recv?after=0", room.name),
+        "",
+    )
+    .await;
+    let messages = json(&body)["messages"].clone();
+    assert_eq!(messages.as_array().unwrap().len(), 1);
+    assert_eq!(messages[0]["taken_back"], seq);
     r.stop();
 }

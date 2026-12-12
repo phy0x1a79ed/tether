@@ -28,6 +28,7 @@ fn config(limits: Limits) -> Config {
         max_sessions: 64,
         client_ip_header: "cf-connecting-ip".into(),
         room_state: None,
+        public_url: None,
         build: "test".into(),
         limits,
     }

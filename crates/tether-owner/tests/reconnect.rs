@@ -106,6 +106,7 @@ impl Rig {
             max_sessions: 8,
             client_ip_header: "cf-connecting-ip".into(),
             room_state: None,
+            public_url: None,
             build: "test".into(),
             limits: Limits::default(),
         };

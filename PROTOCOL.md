@@ -238,12 +238,18 @@ and every session runs without resume, silently.
 Rooms sit beside the family, not inside it. The edge serves them at its own
 root, so a link spells out its kind: `/tether/` is a machine, `/room/` a room.
 The door carries `POST /room` for the operator, and `/room/{name}` with
-`/send`, `/recv`, `/ws`, `/leave`, `/file` and `/file/{id}` for the guest, all
-forwarded with the path unchanged. A file id is 32 lowercase hex characters,
-the token shape. A name is three list words for a task room and six for a persistent
-one, lowercase and joined by hyphens. `room::parse_name` accepts those two
-shapes and no other, so the door's pattern can match them exactly. Without
-these routes the how-to a guest is sent to answers `404`.
+`/send`, `/recv`, `/ws`, `/leave`, `/take-back` and `/file/{file}` for the
+guest, all forwarded with the path unchanged. The door does not carry
+`/room/{name}/clear`. Only the host clears a room, and the host side calls the
+relay on loopback.
+
+A room name is three list words for a task room and six for a persistent one,
+lowercase and joined by hyphens. `room::parse_name` accepts those two shapes
+and no other, so the door's pattern can match them exactly. A file name is
+`files::parse_name`: ASCII letters, digits, `.`, `_` and `-`, with `/` between
+folders, at most 128 bytes, and no empty, `.` or `..` segment. A file uploaded
+under v0.6 keeps its 32-hex id as its name, which that grammar already admits.
+Without these routes the how-to a guest is sent to answers `404`.
 `tether-relay/src/room.rs` owns the rest: who may do what, the two kinds and
 their deadlines, the limits, and the how-to text that is the guest's whole protocol.
 
@@ -400,15 +406,27 @@ released, and which leg of a pairing ended first and how. It says nothing else
 about the session.
 
 A persistent room is the one thing on disk, and only when `AWM_TETHER_ROOM_STATE`
-names a directory. Each one keeps a file there with its name, the SHA-256 of its
-host token and a sequence floor. No message is written, so an encrypted room
-leaves nothing its key would open. After a restart the room answers again with
-an empty backlog, and its next message is numbered above every one it gave out,
-so a cursor from before the restart stays valid. A task room still ends with the
-relay.
+names a directory. Each one keeps three files there:
 
-A room's files are the other thing on disk, under the same directory. They are
-the bytes a member uploaded, sealed when the room is encrypted. A persistent
-room's files survive a restart. Each room keeps its newest 256, the relay takes
-no upload while its disk is under a free-space floor, and the files go when the
-room ends. `tether-relay/src/files.rs` owns the store.
+- `<name>.json`, its name, the SHA-256 of its host token, a sequence floor and
+  its clear epoch.
+- `<name>.backlog`, its newest 256 messages, at most 1 MiB, as the relay carries
+  them. **CAUTION** A room that does not encrypt leaves its messages in plain
+  text on the relay's disk. A room that encrypts leaves only sealed text.
+- `<name>.files`, which side uploaded each of its files.
+
+After a restart the room answers again with the same backlog, and its next
+message is numbered above every one it gave out, so a cursor from before the
+restart stays valid. A task room still ends with the relay, and writes no file.
+
+A room's files are the other thing on disk, finished ones under `files/` and
+unfinished ones under `parts/`. They are the bytes a member uploaded, sealed
+when the room is encrypted. A persistent room's files survive a restart. Each
+room keeps its newest 256, the relay takes no upload while its disk is under a
+free-space floor, and the files go when the room ends or the host clears it.
+`tether-relay/src/files.rs` owns the store.
+
+The layout stays readable by v0.6.1, so a rollback keeps every persistent room.
+That relay reads `<name>.json` alone, ignores the epoch in it, and skips the
+other two files, `parts/` and any file whose name is not a 32-hex id. It serves
+no named file, and it deletes none. Nothing it writes refuses a later restore.
