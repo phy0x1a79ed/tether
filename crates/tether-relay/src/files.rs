@@ -166,16 +166,28 @@ impl Store {
         owners: Option<Index>,
     ) -> Self {
         let owners = owners.map(|i| i.owners).unwrap_or_default();
+        // A part v0.6 left beside its finished files moves to the parts, where
+        // a later part under its id finishes it. A finished file the index
+        // names, under the same name, stays.
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_suffix(".part").filter(|id| is_legacy_id(id)) else {
+                continue;
+            };
+            if owners.contains_key(&name) || !entry.path().is_file() {
+                continue;
+            }
+            let moved =
+                make_private_dir(&parts).and_then(|()| fs::rename(entry.path(), parts.join(id)));
+            if moved.is_err() {
+                remove(&dir, &name);
+            }
+        }
         let mut found: Vec<(std::time::SystemTime, Entry)> = Vec::new();
         for (root, done) in [(&dir, true), (&parts, false)] {
             let mut files = Vec::new();
             walk(root, "", &mut files);
             for (name, meta) in files {
-                // A part v0.6 left in the room's own directory: unfinished,
-                // and no route of this relay can finish it.
-                if done && name.strip_suffix(".part").is_some_and(is_legacy_id) {
-                    continue;
-                }
                 let at = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                 found.push((
                     at,
@@ -270,7 +282,8 @@ impl Store {
         let entry = &mut inner.entries[at];
         entry.busy = false;
         entry.size = size;
-        let replaced = entry.replace;
+        // Only the last part replaces anything: until then the old bytes stay.
+        let replaced = entry.replace && sha256.is_some();
         if sha256.is_some() {
             let target = self.dir.join(name);
             let moved = target

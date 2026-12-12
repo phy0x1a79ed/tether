@@ -427,6 +427,15 @@ free-space floor, and the files go when the room ends or the host clears it.
 `tether-relay/src/files.rs` owns the store.
 
 The layout stays readable by v0.6.1, so a rollback keeps every persistent room.
-That relay reads `<name>.json` alone, ignores the epoch in it, and skips the
-other two files, `parts/` and any file whose name is not a 32-hex id. It serves
-no named file, and it deletes none. Nothing it writes refuses a later restore.
+That relay reads `<name>.json` alone and skips the other two files, `parts/`
+and any file whose name is not a 32-hex id. It serves no named file, and it
+deletes none. `rollback-read.sh` proves this against the v0.6.1 release binary.
+Run it before each release.
+
+A rollback costs two things on the way forward again:
+
+- v0.6.1 rewrites `<name>.json` without its `epoch`. The next restore takes the
+  epoch as the largest of the room file's, the backlog's and the index's, so the
+  clear count comes back.
+- v0.6.1 writes no backlog. After the roll forward, the backlog lacks every
+  message sent under v0.6.1. The host's own history still holds them.

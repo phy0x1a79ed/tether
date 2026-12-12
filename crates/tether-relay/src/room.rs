@@ -51,7 +51,8 @@
 //!
 //! On disk the room file is written first, at the new epoch, and that write is
 //! the clear. A restore drops a backlog or a file index from an older epoch,
-//! with the files it names, so a clear cut short by a crash finishes on start.
+//! and the files of a cleared room whose index is older or missing, so a
+//! clear cut short by a crash finishes on start.
 //!
 //! # Two kinds
 //!
@@ -485,7 +486,9 @@ impl Room {
     /// add a notice naming it so a reader drops its copy.
     pub fn take_back(&self, who: Who, seq: u64, now: Instant) -> Result<u64, TakeBackError> {
         let mut st = self.state.lock().unwrap();
-        st.take_send(now).map_err(TakeBackError::Send)?;
+        if st.ended.is_some() {
+            return Err(TakeBackError::Send(SendError::Ended));
+        }
         let at = st
             .backlog
             .iter()
@@ -494,6 +497,7 @@ impl Room {
         if st.backlog[at].1["by"] != who.as_str() {
             return Err(TakeBackError::NotYours);
         }
+        st.take_send(now).map_err(TakeBackError::Send)?;
         let (_, _, size) = st.backlog.remove(at).expect("the position is in the ring");
         st.bytes -= size;
         self.save_backlog(&mut st);
@@ -668,8 +672,13 @@ impl Rooms {
         let parts = self.uploads.join("parts").join(name);
         let url = format!("{}/room/{name}/file/", self.public);
         let index_file = file.map(index_path);
+        // Every room this relay opens or restores gets an index, so a cleared
+        // room without one lost it in a clear that did not finish.
+        let stale = index
+            .as_ref()
+            .map_or(epoch > 0, |found| found.epoch < epoch);
         match index {
-            Some(found) if found.epoch < epoch => {
+            _ if stale => {
                 // Written before a clear that did not finish: its files go.
                 let store = Store::new(dir, parts, index_file, url, epoch);
                 store.clear(epoch);
@@ -1577,6 +1586,30 @@ mod tests {
         );
         assert!(!dir.join("files").join(&room.name).join("a.txt").exists());
         assert_eq!(back.post(Who::Host, br#"{"from":"h"}"#, t0), Ok(1));
+
+        // The same cut with the file index lost too: a cleared room's files
+        // still go.
+        back.files
+            .put(
+                "b.txt",
+                Who::Guest,
+                crate::files::Mode::Add,
+                0,
+                false,
+                axum::body::Body::from("b"),
+                0,
+            )
+            .await
+            .unwrap();
+        let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        record["epoch"] = 2.into();
+        fs::write(&file, record.to_string()).unwrap();
+        fs::remove_file(dir.join(format!("{}.files", room.name))).unwrap();
+        let back = restart(&dir).get(&room.name, t0).unwrap();
+        assert!(
+            back.files.get("b.txt").is_none(),
+            "a cleared room with no index drops its files"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1592,10 +1625,13 @@ mod tests {
         let theirs = room
             .post(Who::Host, br#"{"from":"h","text":"hi"}"#, t0)
             .unwrap();
-        assert_eq!(
-            room.take_back(Who::Host, mine, t0),
-            Err(TakeBackError::NotYours)
-        );
+        // A refused take-back spends nothing of the room's send window.
+        for _ in 0..=SEND_BURST {
+            assert_eq!(
+                room.take_back(Who::Host, mine, t0),
+                Err(TakeBackError::NotYours)
+            );
+        }
         assert_eq!(
             room.take_back(Who::Guest, 99, t0),
             Err(TakeBackError::Missing)
@@ -1719,10 +1755,51 @@ mod tests {
         fs::write(files.join(format!("{}.part", "f".repeat(32))), "half").unwrap();
         let back = restart(&dir).get(&room.name, t0).unwrap();
         assert_eq!(back.files.get(id).unwrap().1, 3);
-        assert!(back
+        let half = "f".repeat(32);
+        assert!(back.files.get(&format!("{half}.part")).is_none());
+        let rest = back
             .files
-            .get(&format!("{}.part", "f".repeat(32)))
-            .is_none());
+            .put(
+                &half,
+                Who::Guest,
+                crate::files::Mode::Add,
+                4,
+                false,
+                axum::body::Body::from("done"),
+                0,
+            )
+            .await
+            .expect("a v0.6 part finishes under its id");
+        assert_eq!(rest.size, 8);
+        assert_eq!(
+            fs::read_to_string(back.files.get(&half).unwrap().0).unwrap(),
+            "halfdone"
+        );
+
+        // A file a side named like a v0.6 part is a file, and stays one.
+        let lookalike = format!("{}.part", "e".repeat(32));
+        back.files
+            .put(
+                &lookalike,
+                Who::Host,
+                crate::files::Mode::Add,
+                0,
+                false,
+                axum::body::Body::from("mine"),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            restart(&dir)
+                .get(&room.name, t0)
+                .unwrap()
+                .files
+                .get(&lookalike)
+                .unwrap()
+                .1,
+            4
+        );
         let replace = back
             .files
             .put(

@@ -747,6 +747,38 @@ async fn an_upload_adds_or_replaces_and_a_replace_posts_a_notice() {
     assert_eq!(notice["by"], "relay");
     assert_eq!(notice["replaced"]["name"], "notes.md");
     assert_eq!(notice["replaced"]["sha256"], sha.as_str());
+
+    // A replace in parts: the old bytes and no notice until the last part.
+    let (status, body) = host(
+        r.addr,
+        &room,
+        "POST",
+        &format!("{file}?mode=replace&more=1"),
+        "thr",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, got) = guest(r.addr, "GET", &file, "").await;
+    assert_eq!(got, "two", "the old bytes stay until the last part");
+    let recv = format!("/room/{}/recv?after=1", room.name);
+    let (_, body) = guest(r.addr, "GET", &recv, "").await;
+    assert!(
+        json(&body)["messages"].as_array().unwrap().is_empty(),
+        "no notice before the last part: {body}"
+    );
+    let (status, _) = host(r.addr, &room, "POST", &format!("{file}?offset=3"), "ee").await;
+    assert_eq!(status, 200);
+    let (_, got) = guest(r.addr, "GET", &file, "").await;
+    assert_eq!(got, "three");
+    let (_, body) = guest(r.addr, "GET", &recv, "").await;
+    let messages = json(&body)["messages"].clone();
+    assert_eq!(
+        messages.as_array().unwrap().len(),
+        1,
+        "one notice for one replace"
+    );
+    assert_eq!(messages[0]["replaced"]["size"], 5);
+    assert!(messages[0]["replaced"]["sha256"].is_string());
     r.stop();
 }
 
